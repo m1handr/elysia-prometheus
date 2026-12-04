@@ -1,4 +1,4 @@
-import { Elysia, StatusMap, type Context } from 'elysia'
+import { Elysia, StatusMap, type Context, type TraceEvent } from 'elysia'
 import {
 	collectDefaultMetrics,
 	Counter,
@@ -14,6 +14,7 @@ interface PluginOptions {
 	staticLabels: Record<string, string>
 	dynamicLabels: Record<string, (ctx: Context) => string>
 	useRoutePath: boolean
+	lifecycleMetrics: boolean
 }
 
 interface UserPluginOptions extends Partial<PluginOptions> {}
@@ -23,7 +24,8 @@ const DEFAULT_OPTIONS: PluginOptions = {
 	durationBuckets: [0.003, 0.03, 0.1, 0.3, 1.5, 10],
 	staticLabels: {},
 	dynamicLabels: {},
-	useRoutePath: true
+	useRoutePath: true,
+	lifecycleMetrics: false
 }
 
 export default (userOptions: UserPluginOptions = {}) => {
@@ -33,6 +35,7 @@ export default (userOptions: UserPluginOptions = {}) => {
 	collectDefaultMetrics({ register })
 
 	const reservedLabels = new Set(['method', 'path', 'status'])
+	if (opts.lifecycleMetrics) reservedLabels.add('event')
 	const allLabels = { ...opts.staticLabels, ...opts.dynamicLabels }
 
 	for (const label of Object.keys(allLabels)) {
@@ -75,13 +78,17 @@ export default (userOptions: UserPluginOptions = {}) => {
 		return String(ctx.error?.status ?? status ?? 500)
 	}
 
-	function getLabels(ctx: Context, status: string) {
+	function getPath(ctx: Context) {
 		const requestPath = ctx.path ?? new URL(ctx.request.url).pathname
-		const path = opts.useRoutePath ? ctx.route || requestPath : requestPath
+		return normalizePath(
+			opts.useRoutePath ? ctx.route || requestPath : requestPath
+		)
+	}
 
+	function getLabels(ctx: Context, status: string) {
 		const labels: Record<string, string> = {
 			method: ctx.request.method,
-			path: normalizePath(path),
+			path: getPath(ctx),
 			status,
 			...opts.staticLabels
 		}
@@ -122,21 +129,22 @@ export default (userOptions: UserPluginOptions = {}) => {
 		else observe()
 	}
 
+	function isMetricsRequest(ctx: Context) {
+		return (ctx.path ?? new URL(ctx.request.url).pathname).endsWith(
+			opts.metricsPath
+		)
+	}
+
 	function startRequest(context: Pick<Context, 'request'>) {
 		const ctx = context as Context
-		if (
-			(ctx.path ?? new URL(ctx.request.url).pathname).endsWith(
-				opts.metricsPath
-			)
-		)
-			return
+		if (isMetricsRequest(ctx)) return
 		requests.set(ctx.request, {
 			ctx,
 			endTimer: httpRequestDuration.startTimer()
 		})
 	}
 
-	return new Elysia({ name: 'prometheus' })
+	const app = new Elysia({ name: 'prometheus' })
 		.onRequest((ctx) => {
 			startRequest(ctx)
 		})
@@ -165,4 +173,57 @@ export default (userOptions: UserPluginOptions = {}) => {
 				headers: { 'Content-Type': register.contentType }
 			})
 		})
+
+	if (!opts.lifecycleMetrics) return app
+
+	const httpRequestLifecycleDuration = new Histogram({
+		name: 'http_request_lifecycle_duration_seconds',
+		help: 'Time spent in each Elysia lifecycle step, in seconds',
+		labelNames: [
+			'method',
+			'path',
+			'event',
+			...Object.keys(opts.staticLabels)
+		],
+		buckets: opts.durationBuckets,
+		registers: [register]
+	} satisfies HistogramConfiguration<string>)
+
+	app.trace({ as: 'global' }, (trace) => {
+		const ctx = trace.context
+		if (isMetricsRequest(ctx)) return
+
+		const steps: [TraceEvent, typeof trace.onHandle][] = [
+			['parse', trace.onParse],
+			['transform', trace.onTransform],
+			['beforeHandle', trace.onBeforeHandle],
+			['handle', trace.onHandle],
+			['afterHandle', trace.onAfterHandle],
+			['mapResponse', trace.onMapResponse],
+			['error', trace.onError]
+		]
+
+		for (const [event, listen] of steps) {
+			// `handle` always runs; skip other steps the route has no hooks for
+			listen(({ total, onStop }) => {
+				if (event !== 'handle' && !total) return
+
+				onStop(({ elapsed }) => {
+					// Read the path here: the trace starts before routing,
+					// so trace.context.route is not set yet at that point
+					httpRequestLifecycleDuration.observe(
+						{
+							method: ctx.request.method,
+							path: getPath(ctx),
+							event,
+							...opts.staticLabels
+						},
+						elapsed / 1000
+					)
+				})
+			})
+		}
+	})
+
+	return app
 }
