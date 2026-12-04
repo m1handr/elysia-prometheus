@@ -73,6 +73,14 @@ export default (userOptions: UserPluginOptions = {}) => {
 		) {
 			return ctx.response.code.toString()
 		}
+		// For unknown routes some Elysia versions leave set.status at 200;
+		// the error object still carries the real status (404)
+		if (
+			(!ctx.set?.status || ctx.set.status === 200) &&
+			typeof ctx.error?.status === 'number'
+		) {
+			return ctx.error.status.toString()
+		}
 		if (ctx.set?.status) {
 			return ctx.set.status.toString() ?? 'unknown'
 		}
@@ -104,29 +112,30 @@ export default (userOptions: UserPluginOptions = {}) => {
 
 	const requestTimers = new WeakMap<Request, (labels?: any) => void>()
 
+	// Records a request once: the timer is removed after the first call,
+	// so a second hook for the same request does nothing
+	function record(ctx: any) {
+		if (ctx.path.endsWith(opts.metricsPath)) return
+
+		const endTimer = requestTimers.get(ctx.request)
+		if (!endTimer) return
+		requestTimers.delete(ctx.request)
+
+		const labels = getLabels(ctx)
+		httpRequestCounter.inc(labels)
+		endTimer(labels)
+	}
+
 	return new Elysia({ name: 'prometheus' })
 		.onRequest((ctx) => {
 			requestTimers.set(ctx.request, httpRequestDuration.startTimer())
 		})
-		.onAfterResponse({ as: 'global' }, (ctx) => {
-			if (ctx.path.endsWith(opts.metricsPath)) return
-
-			const endTimer = requestTimers.get(ctx.request)
-			if (!endTimer) return
-
-			const labels = getLabels(ctx)
-			httpRequestCounter.inc(labels)
-			endTimer(labels)
-		})
+		.onAfterResponse({ as: 'global' }, record)
 		.onError({ as: 'global' }, (ctx) => {
-			if (ctx.path.endsWith(opts.metricsPath)) return
-
-			const endTimer = requestTimers.get(ctx.request)
-			if (!endTimer) return
-
-			const labels = getLabels(ctx)
-			httpRequestCounter.inc(labels)
-			endTimer(labels)
+			// afterResponse records every request, including errors, after the
+			// app's own error handlers set the final status. Elysia 1.2 skips it
+			// for unknown routes, so only those are recorded here.
+			if (ctx.code === 'NOT_FOUND') record(ctx)
 		})
 		.get(opts.metricsPath, async () => {
 			return new Response(await register.metrics(), {

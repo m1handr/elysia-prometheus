@@ -33,6 +33,7 @@
 		"dev": "bun example/index.ts --watch",
 		"format": "prettier --write .",
 		"build": "bun build.ts",
+		"test": "bun test",
 		"release": "npm run format && npm run build && npm publish --access public"
 	},
 	"devDependencies": {
