@@ -67,19 +67,6 @@ export default (userOptions: UserPluginOptions = {}) => {
 		registers: [register]
 	} satisfies HistogramConfiguration<string>)
 
-	const httpRequestLifecycleDuration = new Histogram({
-		name: 'http_request_lifecycle_duration_seconds',
-		help: 'Time spent in each Elysia lifecycle step, in seconds',
-		labelNames: [
-			'method',
-			'path',
-			'event',
-			...Object.keys(opts.staticLabels)
-		],
-		buckets: opts.durationBuckets,
-		registers: [register]
-	} satisfies HistogramConfiguration<string>)
-
 	function getStatusCode(ctx: any): string {
 		const response = ctx.responseValue ?? ctx.response
 		if (response instanceof Response) return String(response.status)
@@ -142,14 +129,15 @@ export default (userOptions: UserPluginOptions = {}) => {
 		else observe()
 	}
 
+	function isMetricsRequest(ctx: Context) {
+		return (ctx.path ?? new URL(ctx.request.url).pathname).endsWith(
+			opts.metricsPath
+		)
+	}
+
 	function startRequest(context: Pick<Context, 'request'>) {
 		const ctx = context as Context
-		if (
-			(ctx.path ?? new URL(ctx.request.url).pathname).endsWith(
-				opts.metricsPath
-			)
-		)
-			return
+		if (isMetricsRequest(ctx)) return
 		requests.set(ctx.request, {
 			ctx,
 			endTimer: httpRequestDuration.startTimer()
@@ -186,42 +174,56 @@ export default (userOptions: UserPluginOptions = {}) => {
 			})
 		})
 
-	if (opts.lifecycleMetrics)
-		app.trace({ as: 'global' }, (trace) => {
-			const steps: [TraceEvent, typeof trace.onHandle][] = [
-				['parse', trace.onParse],
-				['transform', trace.onTransform],
-				['beforeHandle', trace.onBeforeHandle],
-				['handle', trace.onHandle],
-				['afterHandle', trace.onAfterHandle],
-				['mapResponse', trace.onMapResponse],
-				['error', trace.onError]
-			]
+	if (!opts.lifecycleMetrics) return app
 
-			for (const [event, listen] of steps) {
-				// `handle` always runs; skip other steps the route has no hooks for
-				listen(({ total, onStop }) => {
-					if (event !== 'handle' && !total) return
+	const httpRequestLifecycleDuration = new Histogram({
+		name: 'http_request_lifecycle_duration_seconds',
+		help: 'Time spent in each Elysia lifecycle step, in seconds',
+		labelNames: [
+			'method',
+			'path',
+			'event',
+			...Object.keys(opts.staticLabels)
+		],
+		buckets: opts.durationBuckets,
+		registers: [register]
+	} satisfies HistogramConfiguration<string>)
 
-					onStop(({ elapsed }) => {
-						// Read the path here: the trace starts before routing,
-						// so trace.context.route is not set yet at that point
-						const ctx = trace.context
-						if (ctx.path.endsWith(opts.metricsPath)) return
+	app.trace({ as: 'global' }, (trace) => {
+		const ctx = trace.context
+		if (isMetricsRequest(ctx)) return
 
-						httpRequestLifecycleDuration.observe(
-							{
-								method: ctx.request.method,
-								path: getPath(ctx),
-								event,
-								...opts.staticLabels
-							},
-							elapsed / 1000
-						)
-					})
+		const steps: [TraceEvent, typeof trace.onHandle][] = [
+			['parse', trace.onParse],
+			['transform', trace.onTransform],
+			['beforeHandle', trace.onBeforeHandle],
+			['handle', trace.onHandle],
+			['afterHandle', trace.onAfterHandle],
+			['mapResponse', trace.onMapResponse],
+			['error', trace.onError]
+		]
+
+		for (const [event, listen] of steps) {
+			// `handle` always runs; skip other steps the route has no hooks for
+			listen(({ total, onStop }) => {
+				if (event !== 'handle' && !total) return
+
+				onStop(({ elapsed }) => {
+					// Read the path here: the trace starts before routing,
+					// so trace.context.route is not set yet at that point
+					httpRequestLifecycleDuration.observe(
+						{
+							method: ctx.request.method,
+							path: getPath(ctx),
+							event,
+							...opts.staticLabels
+						},
+						elapsed / 1000
+					)
 				})
-			}
-		})
+			})
+		}
+	})
 
 	return app
 }

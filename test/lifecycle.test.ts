@@ -59,15 +59,13 @@ describe('lifecycleMetrics', () => {
 		expect(body).not.toMatch(/lifecycle[^\n]*path="\/metrics"/)
 	})
 
-	it('is off by default because .trace() roughly halves throughput', async () => {
+	it('does not expose the histogram when the option is disabled', async () => {
 		const app = new Elysia().use(prometheusPlugin()).get('/', () => 'ok')
 
 		await app.handle(req('/'))
 		const body = await scrape(app)
 
-		expect(body).not.toContain(
-			'http_request_lifecycle_duration_seconds_count'
-		)
+		expect(body).not.toContain('http_request_lifecycle_duration_seconds')
 	})
 
 	it('rejects a static label named `event`, which the lifecycle histogram uses', () => {

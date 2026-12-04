@@ -109,6 +109,7 @@ It is off by default because `.trace()` is expensive. On a handler that does not
 
 Known limits:
 
+- Lifecycle timing requires Elysia’s default AOT mode. Elysia does not run `.trace()` callbacks with `aot: false`.
 - When `beforeHandle` returns early (for example a 401), Elysia's trace still reports a `handle` step of about 0 ms, though the handler did not run.
 - Body parsing without a custom parser has no hook, so it does not show up as a `parse` step.
 
