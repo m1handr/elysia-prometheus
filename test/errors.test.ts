@@ -78,11 +78,11 @@ describe('each request is counted once, with the status the client received', ()
 		const app = new App()
 			.use(prometheusPlugin())
 			.macro({
-				teapot: {
+				teapot: () => ({
 					async resolve() {
 						return fail(418)
 					}
-				}
+				})
 			})
 			.get('/macro', () => 'ok', { teapot: true })
 
@@ -137,6 +137,42 @@ describe('each request is counted once, with the status the client received', ()
 
 		expect(res.status).toBe(503)
 		expect(countsFor(await scrape(app), '/flaky')).toEqual({ '503': 1 })
+	})
+
+	it('records the status and route of a raw Response', async () => {
+		const app = new App()
+			.use(prometheusPlugin())
+			.get('/users/:name', () => new Response(null, { status: 204 }))
+
+		const res = await app.handle(req('/users/alice'))
+
+		expect(res.status).toBe(204)
+		expect(countsFor(await scrape(app), '/users/:name')).toEqual({
+			'204': 1
+		})
+	})
+
+	it('keeps the final status when an app handles a missing route', async () => {
+		const app = new App().use(prometheusPlugin()).onError(({ code }) => {
+			if (code === 'NOT_FOUND')
+				return new Response('gone', { status: 410 })
+		})
+
+		const res = await app.handle(req('/missing'))
+
+		expect(res.status).toBe(410)
+		expect(countsFor(await scrape(app), '/missing')).toEqual({ '410': 1 })
+	})
+
+	it('ignores a numeric code in a normal response body', async () => {
+		const app = new App()
+			.use(prometheusPlugin())
+			.get('/result', () => ({ code: 123 }))
+
+		const res = await app.handle(req('/result'))
+
+		expect(res.status).toBe(200)
+		expect(countsFor(await scrape(app), '/result')).toEqual({ '200': 1 })
 	})
 
 	it('successful request', async () => {

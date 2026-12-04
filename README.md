@@ -62,6 +62,8 @@ const app = new Elysia()
 
 - `status` – HTTP status code (`200`, `404`, etc.)
 
+With Elysia’s default AOT mode, the status label comes from the final HTTP response. With `aot: false`, Elysia can run its after-response hook before an asynchronous error handler completes, so its status label may differ from the response.
+
 ### Custom Labels
 
 - `staticLabels`: Adds the same label value for every request
