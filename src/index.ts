@@ -1,4 +1,4 @@
-import { Elysia, type Context } from 'elysia'
+import { Elysia, StatusMap, type Context } from 'elysia'
 import {
 	collectDefaultMetrics,
 	Counter,
@@ -64,43 +64,30 @@ export default (userOptions: UserPluginOptions = {}) => {
 		registers: [register]
 	} satisfies HistogramConfiguration<string>)
 
-	const getStatusCode = (ctx: any): string => {
-		if (
-			typeof ctx.response === 'object' &&
-			ctx.response !== null &&
-			'code' in ctx.response &&
-			typeof ctx.response.code === 'number'
-		) {
-			return ctx.response.code.toString()
-		}
-		// For unknown routes some Elysia versions leave set.status at 200;
-		// the error object still carries the real status (404)
-		if (
-			(!ctx.set?.status || ctx.set.status === 200) &&
-			typeof ctx.error?.status === 'number'
-		) {
-			return ctx.error.status.toString()
-		}
-		if (ctx.set?.status) {
-			return ctx.set.status.toString() ?? 'unknown'
-		}
-		return '500'
+	function getStatusCode(ctx: any): string {
+		const response = ctx.responseValue ?? ctx.response
+		if (response instanceof Response) return String(response.status)
+
+		const status = ctx.set?.status
+		if (typeof status === 'string')
+			return String(StatusMap[status as keyof typeof StatusMap])
+		if (status && status !== 200) return String(status)
+		return String(ctx.error?.status ?? status ?? 500)
 	}
 
-	function getLabels(ctx: any) {
-		const path = opts.useRoutePath
-			? (ctx.route as string) || ctx.path
-			: ctx.path
+	function getLabels(ctx: Context, status: string) {
+		const requestPath = ctx.path ?? new URL(ctx.request.url).pathname
+		const path = opts.useRoutePath ? ctx.route || requestPath : requestPath
 
 		const labels: Record<string, string> = {
 			method: ctx.request.method,
 			path: normalizePath(path),
-			status: getStatusCode(ctx),
+			status,
 			...opts.staticLabels
 		}
 
 		for (const [key, fn] of Object.entries(opts.dynamicLabels)) {
-			labels[key] = fn(ctx as Context)
+			labels[key] = fn(ctx)
 		}
 
 		return labels
@@ -110,32 +97,68 @@ export default (userOptions: UserPluginOptions = {}) => {
 		return path.replace(/\/\d+([\/?]|$)/g, '/:id$1')
 	}
 
-	const requestTimers = new WeakMap<Request, (labels?: any) => void>()
+	const requests = new WeakMap<
+		Request,
+		{
+			ctx: Context
+			endTimer: (labels: Record<string, string>) => void
+		}
+	>()
+	const wrappedRequests = new WeakSet<Request>()
 
-	// Records a request once: the timer is removed after the first call,
-	// so a second hook for the same request does nothing
-	function record(ctx: any) {
-		if (ctx.path.endsWith(opts.metricsPath)) return
+	function record(request: Request, status: string, defer = false) {
+		const entry = requests.get(request)
+		if (!entry) return
+		requests.delete(request)
 
-		const endTimer = requestTimers.get(ctx.request)
-		if (!endTimer) return
-		requestTimers.delete(ctx.request)
+		const { ctx, endTimer } = entry
+		const observe = () => {
+			const labels = getLabels(ctx, status)
+			httpRequestCounter.inc(labels)
+			endTimer(labels)
+		}
 
-		const labels = getLabels(ctx)
-		httpRequestCounter.inc(labels)
-		endTimer(labels)
+		if (defer) queueMicrotask(observe)
+		else observe()
+	}
+
+	function startRequest(context: Pick<Context, 'request'>) {
+		const ctx = context as Context
+		if (
+			(ctx.path ?? new URL(ctx.request.url).pathname).endsWith(
+				opts.metricsPath
+			)
+		)
+			return
+		requests.set(ctx.request, {
+			ctx,
+			endTimer: httpRequestDuration.startTimer()
+		})
 	}
 
 	return new Elysia({ name: 'prometheus' })
 		.onRequest((ctx) => {
-			requestTimers.set(ctx.request, httpRequestDuration.startTimer())
+			startRequest(ctx)
 		})
-		.onAfterResponse({ as: 'global' }, record)
-		.onError({ as: 'global' }, (ctx) => {
-			// afterResponse records every request, including errors, after the
-			// app's own error handlers set the final status. Elysia 1.2 skips it
-			// for unknown routes, so only those are recorded here.
-			if (ctx.code === 'NOT_FOUND') record(ctx)
+		.wrap((handle, request) => (...args: unknown[]) => {
+			wrappedRequests.add(request)
+			const finish = (response: unknown) => {
+				wrappedRequests.delete(request)
+				if (response instanceof Response)
+					record(request, String(response.status), true)
+				return response
+			}
+
+			// Use the mapped response, including when Elysia skips afterResponse.
+			const response = handle(...args)
+			return response instanceof Promise
+				? response.then(finish)
+				: finish(response)
+		})
+		.onAfterResponse({ as: 'global' }, (ctx) => {
+			// Elysia's dynamic handler bypasses wrap().
+			if (!wrappedRequests.has(ctx.request))
+				record(ctx.request, getStatusCode(ctx))
 		})
 		.get(opts.metricsPath, async () => {
 			return new Response(await register.metrics(), {
