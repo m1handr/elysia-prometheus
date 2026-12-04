@@ -1,4 +1,4 @@
-import { Elysia, type Context } from 'elysia'
+import { Elysia, type Context, type TraceEvent } from 'elysia'
 import {
 	collectDefaultMetrics,
 	Counter,
@@ -14,6 +14,7 @@ interface PluginOptions {
 	staticLabels: Record<string, string>
 	dynamicLabels: Record<string, (ctx: Context) => string>
 	useRoutePath: boolean
+	lifecycleMetrics: boolean
 }
 
 interface UserPluginOptions extends Partial<PluginOptions> {}
@@ -23,7 +24,8 @@ const DEFAULT_OPTIONS: PluginOptions = {
 	durationBuckets: [0.003, 0.03, 0.1, 0.3, 1.5, 10],
 	staticLabels: {},
 	dynamicLabels: {},
-	useRoutePath: true
+	useRoutePath: true,
+	lifecycleMetrics: false
 }
 
 export default (userOptions: UserPluginOptions = {}) => {
@@ -33,6 +35,7 @@ export default (userOptions: UserPluginOptions = {}) => {
 	collectDefaultMetrics({ register })
 
 	const reservedLabels = new Set(['method', 'path', 'status'])
+	if (opts.lifecycleMetrics) reservedLabels.add('event')
 	const allLabels = { ...opts.staticLabels, ...opts.dynamicLabels }
 
 	for (const label of Object.keys(allLabels)) {
@@ -64,6 +67,19 @@ export default (userOptions: UserPluginOptions = {}) => {
 		registers: [register]
 	} satisfies HistogramConfiguration<string>)
 
+	const httpRequestLifecycleDuration = new Histogram({
+		name: 'http_request_lifecycle_duration_seconds',
+		help: 'Time spent in each Elysia lifecycle step, in seconds',
+		labelNames: [
+			'method',
+			'path',
+			'event',
+			...Object.keys(opts.staticLabels)
+		],
+		buckets: opts.durationBuckets,
+		registers: [register]
+	} satisfies HistogramConfiguration<string>)
+
 	const getStatusCode = (ctx: any): string => {
 		if (
 			typeof ctx.response === 'object' &&
@@ -87,14 +103,16 @@ export default (userOptions: UserPluginOptions = {}) => {
 		return '500'
 	}
 
-	function getLabels(ctx: any) {
-		const path = opts.useRoutePath
-			? (ctx.route as string) || ctx.path
-			: ctx.path
+	function getPath(ctx: any) {
+		return normalizePath(
+			opts.useRoutePath ? (ctx.route as string) || ctx.path : ctx.path
+		)
+	}
 
+	function getLabels(ctx: any) {
 		const labels: Record<string, string> = {
 			method: ctx.request.method,
-			path: normalizePath(path),
+			path: getPath(ctx),
 			status: getStatusCode(ctx),
 			...opts.staticLabels
 		}
@@ -126,7 +144,7 @@ export default (userOptions: UserPluginOptions = {}) => {
 		endTimer(labels)
 	}
 
-	return new Elysia({ name: 'prometheus' })
+	const app = new Elysia({ name: 'prometheus' })
 		.onRequest((ctx) => {
 			requestTimers.set(ctx.request, httpRequestDuration.startTimer())
 		})
@@ -142,4 +160,43 @@ export default (userOptions: UserPluginOptions = {}) => {
 				headers: { 'Content-Type': register.contentType }
 			})
 		})
+
+	if (opts.lifecycleMetrics)
+		app.trace({ as: 'global' }, (trace) => {
+			const steps: [TraceEvent, typeof trace.onHandle][] = [
+				['parse', trace.onParse],
+				['transform', trace.onTransform],
+				['beforeHandle', trace.onBeforeHandle],
+				['handle', trace.onHandle],
+				['afterHandle', trace.onAfterHandle],
+				['mapResponse', trace.onMapResponse],
+				['error', trace.onError]
+			]
+
+			for (const [event, listen] of steps) {
+				// `handle` always runs; skip other steps the route has no hooks for
+				listen(({ total, onStop }) => {
+					if (event !== 'handle' && !total) return
+
+					onStop(({ elapsed }) => {
+						// Read the path here: the trace starts before routing,
+						// so trace.context.route is not set yet at that point
+						const ctx = trace.context
+						if (ctx.path.endsWith(opts.metricsPath)) return
+
+						httpRequestLifecycleDuration.observe(
+							{
+								method: ctx.request.method,
+								path: getPath(ctx),
+								event,
+								...opts.staticLabels
+							},
+							elapsed / 1000
+						)
+					})
+				})
+			}
+		})
+
+	return app
 }
